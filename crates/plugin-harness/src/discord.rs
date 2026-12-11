@@ -1053,16 +1053,43 @@ impl Discord {
       Some(said.id)
    }
 
-   /// Takes the newest message away, and gives the `MESSAGE_DELETE` the
-   /// gateway sends for it.
-   pub fn unsay(&mut self) -> Option<String> {
+   /// Takes the newest message away, and gives its id and the
+   /// `MESSAGE_DELETE` the gateway sends for it.
+   pub fn unsay(&mut self) -> Option<(u64, String)> {
       let said = self.said.pop()?;
-      serde_json::to_string(&Deleted {
+      let event = serde_json::to_string(&Deleted {
          id:         said.id.to_string(),
          channel_id: said.channel.to_string(),
          guild_id:   self.guild_of(said.channel),
       })
-      .ok()
+      .ok()?;
+      Some((said.id, event))
+   }
+
+   /// Does what the fake's `/harness/<change>` asks, and gives the message
+   /// changed and the event the gateway sends for it.
+   pub fn told(
+      &mut self,
+      change: &str,
+      channel: u64,
+      author: u64,
+      content: &str,
+   ) -> Option<(u64, &'static str, String)> {
+      match change {
+         "say" => {
+            let id = self.say(channel, author, content);
+            Some((id, "MESSAGE_CREATE", self.created(id)?))
+         },
+         "edit" => {
+            let id = self.edit(content)?;
+            Some((id, "MESSAGE_UPDATE", self.created(id)?))
+         },
+         "delete" => {
+            let (id, event) = self.unsay()?;
+            Some((id, "MESSAGE_DELETE", event))
+         },
+         _ => None,
+      }
    }
 
    fn guild_of(&self, channel: u64) -> Option<String> {

@@ -69,15 +69,18 @@ use misstep::{
 use phoenix_runtime::PluginState;
 use plugin_harness::{
    Host,
+   Live,
    Paths,
    Reply,
+   Report,
    Session,
 };
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
                      [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
                      <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm> | buttons]\n       \
-                     plugin-harness serve <host:port>\n       plugin-harness sign-in <data folder>";
+                     plugin-harness serve <host:port>\n       plugin-harness live <host:port> <data folder> \
+                     <fake host:port> <client> <canary.wasm>\n       plugin-harness sign-in <data folder>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
@@ -96,6 +99,17 @@ fn main() -> misstep::Result<ExitCode> {
       },
       [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
          live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
+      },
+      [live, shell, data, fake, client, canary] if live == "live" => {
+         let canary = fs::read(canary).with_context(|| canary.clone())?;
+         let setup = Live {
+            shell,
+            data: Path::new(data),
+            fake,
+            client,
+            canary: &canary,
+         };
+         Ok(tell(&setup.run()?))
       },
       [serve, address] if serve == "serve" => {
          plugin_harness::serve(address).with_context(|| address.clone())?;
@@ -163,6 +177,11 @@ fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
       Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
       Probe::Buttons => plugin_harness::buttons(shell, token)?,
    };
+   Ok(tell(&report))
+}
+
+/// Prints `report`, and whether nothing in it failed.
+fn tell(report: &Report) -> ExitCode {
    for note in &report.notes {
       println!("note  {note}");
    }
@@ -170,11 +189,11 @@ fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
       println!("FAIL  {failure}");
    }
    println!("{} failed", report.failures.len());
-   Ok(if report.failures.is_empty() {
+   if report.failures.is_empty() {
       ExitCode::SUCCESS
    } else {
       ExitCode::FAILURE
-   })
+   }
 }
 
 /// Starts each plugin in `plugins` in a child process and counts how they end.
