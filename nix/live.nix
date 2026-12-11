@@ -106,6 +106,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_open_port(443)
@@ -157,7 +158,7 @@ pkgs.testers.runNixOSTest {
     print(machine.succeed(f"{probe} buttons"))
 
     def pushed(change, name, content=""):
-        machine.succeed(f"curl -fsS -X POST --data-binary @- http://127.0.0.1:8080/harness/{change} <<'SAID'\n{content}\nSAID")
+        machine.succeed(f"printf %s {shlex.quote(content)} | curl -fsS -X POST --data-binary @- http://127.0.0.1:8080/harness/{change}")
         seen = f"curl -fsS -H 'X-Sunbird-Token: {token}' 'http://127.0.0.1:4242/events?match={name}'"
         machine.wait_until_succeeds(f"{seen} | grep -q {name}", timeout=20)
 
@@ -167,6 +168,18 @@ pkgs.testers.runNixOSTest {
     pushed("edit", "MESSAGE_UPDATE", "edited by the harness")
     pushed("delete", "MESSAGE_DELETE")
     machine.sleep(3)
+
+    # block-keywords drops the event, so Discord never stores the message.
+    machine.succeed(f"""curl -fsS -H 'X-Sunbird-Token: {token}' -d '{{"key": "blockedWords", "value": "spoiler"}}' http://127.0.0.1:4242/plugins/block-keywords/setting""")
+    pushed("say", "MESSAGE_CREATE", "a huge SPOILER")
+    pushed("say", "MESSAGE_CREATE", "nothing to see")
+
+    def stored(content):
+        cache = "${pkgs.sqlite}/bin/sqlite3 /home/alice/discord/store/1/cache.sqlite"
+        return f"""test "$({cache} "select count(*) from messages where v like '%{content}%'")" = 1"""
+
+    machine.wait_until_succeeds(stored("nothing to see"), timeout=20)
+    machine.fail(stored("a huge SPOILER"))
     print(machine.succeed(probe))
   '';
 }

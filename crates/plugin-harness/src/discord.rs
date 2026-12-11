@@ -104,6 +104,7 @@ pub struct Discord {
    language:  String,
    /// The messages a channel shows, oldest first.
    said:      Vec<Said>,
+   last_said: u64,
 }
 
 struct Said {
@@ -1031,7 +1032,9 @@ struct Deleted {
 impl Discord {
    /// `author` says `content` in `channel`.
    pub fn say(&mut self, channel: u64, author: u64, content: &str) -> u64 {
-      let id = FIRST_SAID + self.said.len() as u64;
+      // A deleted message's id is never used again.
+      let id = self.last_said.max(FIRST_SAID - 1) + 1;
+      self.last_said = id;
       self.said.push(Said {
          id,
          channel,
