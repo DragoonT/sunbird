@@ -255,6 +255,30 @@ impl Live<'_> {
             .failures
             .push("no-blocked-messages let a blocked user's message into Discord".to_owned());
       }
+
+      // Discord keeps what a blocked user says, so the row missing above is the
+      // plugin's doing.
+      ask(
+         self.shell,
+         token,
+         "POST",
+         "/plugins/no-blocked-messages/disable",
+         &[],
+      )?;
+      let shown = self.push(&Push::Intrude("with the plugin off"))?;
+      let stored = wait("Discord storing a message", TAKEN, || self.content(shown));
+      ask(
+         self.shell,
+         token,
+         "POST",
+         "/plugins/no-blocked-messages/enable",
+         &[],
+      )?;
+      if stored.is_err() {
+         report.failures.push(
+            "Discord stored no message from a blocked user with no-blocked-messages off".to_owned(),
+         );
+      }
       Ok(())
    }
 
