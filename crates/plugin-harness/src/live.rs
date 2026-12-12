@@ -23,6 +23,7 @@ use phoenix_runtime::{
    Chosen,
    store,
 };
+use serde::Deserialize;
 
 use crate::{
    discord,
@@ -63,6 +64,54 @@ const LONGEST: &str = match str::from_utf8(&[b'x'; 4000]) {
    Ok(longest) => longest,
    Err(_) => "",
 };
+
+/// The pieces a random message is put together from.
+const PIECES: [&str; 20] = [
+   "hello",
+   "**",
+   "||",
+   "`",
+   "```rs\nfn main() {}\n```",
+   "> ",
+   "# ",
+   "<@1>",
+   "<@&1>",
+   "<#1>",
+   "@everyone",
+   "<:name:1>",
+   "<a:name:1>",
+   "<t:0:R>",
+   "https://example.com/post?utm_source=mail&id=3",
+   "[text](https://example.com)",
+   "\u{1f600}",
+   "\u{202e}",
+   "\u{200b}",
+   "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
+];
+const JOINS: [&str; 3] = ["", " ", "\n"];
+/// How many random messages the fake's user says.
+const RANDOM: usize = 24;
+
+/// Xorshift64, which repeats a run from its seed.
+struct Random(u64);
+
+impl Random {
+   fn below(&mut self, limit: usize) -> usize {
+      self.0 ^= self.0 << 13;
+      self.0 ^= self.0 >> 7;
+      self.0 ^= self.0 << 17;
+      usize::try_from(self.0 % limit as u64).unwrap_or_default()
+   }
+
+   fn message(&mut self) -> String {
+      let mut message = String::new();
+      for _ in 0..=self.below(8) {
+         message.push_str(PIECES[self.below(PIECES.len())]);
+         message.push_str(JOINS[self.below(JOINS.len())]);
+      }
+      message
+   }
+}
 
 /// What the fake's user does in its channel.
 enum Push<'push> {
@@ -111,6 +160,8 @@ pub struct Live<'live> {
    pub client: &'live str,
    /// The built canary plugin.
    pub canary: &'live [u8],
+   /// What the random messages are made from, to say the same ones again.
+   pub seed:   u64,
 }
 
 /// Tries `step` until it gives something or `limit` passes.
@@ -135,18 +186,52 @@ fn wait<T>(
 }
 
 impl Live<'_> {
-   /// Whether Discord's cache holds message `id`. A read that lands on a
-   /// write Discord is in the middle of counts as not yet.
-   fn stored(&self, id: u64) -> bool {
+   /// What message `id` says in Discord's cache, once it is there.
+   fn content(&self, id: u64) -> Option<String> {
+      #[derive(Deserialize)]
+      struct Kept {
+         content: String,
+      }
+
       let cache = self
          .data
          .join("store")
          .join(ACCOUNT.to_string())
          .join("cache.sqlite");
-      store::sqlite(&cache, "SELECT k FROM messages WHERE k LIKE ?", &[format!(
+      let rows = store::sqlite(&cache, "SELECT v FROM messages WHERE k LIKE ?", &[format!(
          "%:{id:020}"
       )])
-      .is_ok_and(|rows| rows.first("k").is_some())
+      .ok()?;
+      serde_json::from_str::<Kept>(rows.first("v")?.text()?)
+         .ok()
+         .map(|kept| kept.content)
+   }
+
+   /// Has the fake's user do `push`, and waits for the client to take the
+   /// event.
+   fn taken(&self, token: &str, push: &Push<'_>) -> Result<(), Error> {
+      ask(self.shell, token, "POST", "/clear", &[])?;
+      self.push(push)?;
+      let events = format!("/events?match={}", push.event());
+      wait(push.event(), TAKEN, || {
+         ask(self.shell, token, "GET", &events, &[])
+            .ok()
+            .filter(|seen| seen.contains(push.event()))
+      })
+      .map(drop)
+   }
+
+   /// clear-urls rewrites the event, so Discord stores the link without its
+   /// tracker.
+   fn clear_urls(&self, report: &mut Report) -> Result<(), Error> {
+      let id = self.push(&Push::Say("https://example.com/post?utm_source=mail&id=3"))?;
+      let kept = wait("Discord storing a message", TAKEN, || self.content(id))?;
+      if kept != "https://example.com/post?id=3" {
+         report
+            .failures
+            .push("clear-urls left the tracker on a link Discord stored".to_owned());
+      }
+      Ok(())
    }
 
    /// Has the fake's user do `push`, and gives the message's id.
@@ -184,9 +269,9 @@ impl Live<'_> {
       let blocked = self.push(&Push::Say("a huge SPOILER"))?;
       let kept = self.push(&Push::Say("nothing to see"))?;
       wait("Discord storing a message", TAKEN, || {
-         self.stored(kept).then_some(())
+         self.content(kept).map(drop)
       })?;
-      if self.stored(blocked) {
+      if self.content(blocked).is_some() {
          report
             .failures
             .push("block-keywords let a message with a blocked word into Discord".to_owned());
@@ -278,16 +363,15 @@ impl Live<'_> {
          .map(|said| Push::Say(said))
          .chain([Push::Edit("edited by the harness"), Push::Delete]);
       for push in pushes {
-         ask(shell, token, "POST", "/clear", &[])?;
-         self.push(&push)?;
-         let events = format!("/events?match={}", push.event());
-         wait(push.event(), TAKEN, || {
-            ask(shell, token, "GET", &events, &[])
-               .ok()
-               .filter(|seen| seen.contains(push.event()))
-         })?;
+         self.taken(token, &push)?;
       }
+      let mut random = Random(self.seed.max(1));
+      for _ in 0..RANDOM {
+         self.taken(token, &Push::Say(&random.message()))?;
+      }
+      report.notes.push(format!("{RANDOM} random messages taken"));
 
+      self.clear_urls(&mut report)?;
       self.block_keywords(token, &mut report)?;
 
       report.take(probe::probe(shell, token)?);

@@ -102,13 +102,21 @@ fn main() -> misstep::Result<ExitCode> {
       },
       [live, shell, data, fake, client, canary] if live == "live" => {
          let canary = fs::read(canary).with_context(|| canary.clone())?;
+         let seed = match env::var("SUNBIRD_LIVE_SEED") {
+            Ok(seed) => seed.parse::<u64>().context("SUNBIRD_LIVE_SEED is not a number")?,
+            // The same messages every run, so a change is never failed by ones it did not meet.
+            Err(_) => 1,
+         };
          let setup = Live {
             shell,
             data: Path::new(data),
             fake,
             client,
             canary: &canary,
+            seed,
          };
+         // Printed first, since a step that never happens ends the run with no report.
+         println!("seed  {seed}");
          Ok(tell(&setup.run()?))
       },
       [serve, address] if serve == "serve" => {
