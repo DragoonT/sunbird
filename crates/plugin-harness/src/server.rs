@@ -46,6 +46,7 @@ use sha1_smol::Sha1;
 
 use crate::{
    discord::{
+      Cast,
       Discord,
       username,
    },
@@ -146,16 +147,14 @@ fn send<T: Serialize>(stream: &mut TcpStream, first: bool, frame: &Frame<'_, T>)
 }
 
 /// The Discord served, and the gateway connections it pushes events down.
-#[derive(Default)]
 struct Served {
    discord:  Mutex<Discord>,
    /// Every write to a gateway connection holds this, so a pushed event never
    /// lands inside another frame.
    gateways: Mutex<Vec<TcpStream>>,
    sequence: AtomicU32,
-   /// The channel and user of `POST /harness/say`, whose newest message
-   /// `/harness/edit` and `/harness/delete` change.
-   speaker:  (u64, u64),
+   /// Who `POST /harness/<change>` acts as.
+   cast:     Cast,
    /// The server of that channel.
    server:   u64,
 }
@@ -198,11 +197,10 @@ type Change = (Vec<u8>, Option<(&'static str, String)>);
 impl Served {
    /// What `/harness/<change>` does to the Discord served.
    fn change(&self, method: Option<&str>, change: &str, content: &str) -> Option<Change> {
-      let (channel, author) = self.speaker;
       if (method, change) == (Some("GET"), "channel") {
          let spot = Where {
-            server: self.server,
-            channel,
+            server:  self.server,
+            channel: self.cast.channel,
          };
          return serde_json::to_vec(&spot).ok().map(|spot| (spot, None));
       }
@@ -214,7 +212,7 @@ impl Served {
          .discord
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
-         .told(change, channel, author, content)?;
+         .told(change, &self.cast, content)?;
       Some((serde_json::to_vec(&Told { id }).ok()?, Some((name, event))))
    }
 }
@@ -337,6 +335,7 @@ fn answer(mut stream: TcpStream, world: &Served) -> io::Result<()> {
    let discord = discord.lock().unwrap_or_else(PoisonError::into_inner);
    let body = match (method, route.as_slice()) {
       (Some("GET"), ["users", "@me"]) => Some(discord.me_reply()),
+      (Some("GET"), ["users", "@me", "relationships"]) => Some(discord.relationships_reply()),
       (Some("GET"), ["channels", channel, "messages"]) => {
          channel
             .parse()
@@ -414,14 +413,21 @@ pub fn serve(address: &str) -> io::Result<()> {
    let channel = discord.add_channel(Some(server));
    let friend = discord.add_user();
    discord.join(server, friend);
+   let stranger = discord.add_user();
+   discord.join(server, stranger);
    discord.say(channel, friend, "hello from the harness");
 
    let listener = TcpListener::bind(address)?;
    let world = Arc::new(Served {
       discord: Mutex::new(discord),
-      speaker: (channel, friend),
+      gateways: Mutex::default(),
+      sequence: AtomicU32::default(),
+      cast: Cast {
+         channel,
+         friend,
+         stranger,
+      },
       server,
-      ..Served::default()
    });
    for stream in listener.incoming() {
       let (stream, world) = (stream?, Arc::clone(&world));

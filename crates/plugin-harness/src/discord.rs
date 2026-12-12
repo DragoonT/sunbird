@@ -105,6 +105,8 @@ pub struct Discord {
    /// The messages a channel shows, oldest first.
    said:      Vec<Said>,
    last_said: u64,
+   /// The users the account blocks.
+   blocked:   Vec<u64>,
 }
 
 struct Said {
@@ -1022,6 +1024,26 @@ struct Created<'discord> {
    guild_id: Option<String>,
 }
 
+/// Who the fake's `/harness/<change>` routes act as, and where.
+pub struct Cast {
+   pub channel:  u64,
+   /// Says, edits and deletes.
+   pub friend:   u64,
+   /// Gets blocked, and says what a blocked user says.
+   pub stranger: u64,
+}
+
+/// The account's block of a user, as the API lists it and the gateway
+/// announces it.
+#[derive(Serialize)]
+struct Blocking<'discord> {
+   id:           String,
+   r#type:       u8,
+   nickname:     Option<&'static str>,
+   user:         Person<'discord>,
+   user_ignored: bool,
+}
+
 #[derive(Serialize)]
 struct Deleted {
    id:         String,
@@ -1071,14 +1093,22 @@ impl Discord {
    pub fn told(
       &mut self,
       change: &str,
-      channel: u64,
-      author: u64,
+      cast: &Cast,
       content: &str,
    ) -> Option<(u64, &'static str, String)> {
       match change {
          "say" => {
-            let id = self.say(channel, author, content);
+            let id = self.say(cast.channel, cast.friend, content);
             Some((id, "MESSAGE_CREATE", self.created(id)?))
+         },
+         "intrude" => {
+            let id = self.say(cast.channel, cast.stranger, content);
+            Some((id, "MESSAGE_CREATE", self.created(id)?))
+         },
+         "block" => {
+            self.blocked.push(cast.stranger);
+            let event = serde_json::to_string(&self.blocking(cast.stranger)).ok()?;
+            Some((cast.stranger, "RELATIONSHIP_ADD", event))
          },
          "edit" => {
             let id = self.edit(content)?;
@@ -1090,6 +1120,27 @@ impl Discord {
          },
          _ => None,
       }
+   }
+
+   fn blocking(&self, user: u64) -> Blocking<'_> {
+      Blocking {
+         id: user.to_string(),
+         r#type: 2,
+         nickname: None,
+         user: self.person(user),
+         user_ignored: false,
+      }
+   }
+
+   /// What `GET /users/@me/relationships` answers.
+   #[must_use]
+   pub fn relationships_reply(&self) -> Vec<u8> {
+      let blocked = self
+         .blocked
+         .iter()
+         .map(|user| self.blocking(*user))
+         .collect::<Vec<Blocking<'_>>>();
+      serde_json::to_vec(&blocked).unwrap_or_default()
    }
 
    fn guild_of(&self, channel: u64) -> Option<String> {

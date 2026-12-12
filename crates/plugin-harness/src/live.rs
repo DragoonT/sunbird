@@ -120,6 +120,10 @@ enum Push<'push> {
    Edit(&'push str),
    /// Of the newest message.
    Delete,
+   /// The account blocks the fake's second user.
+   Block,
+   /// That second user says this.
+   Intrude(&'push str),
 }
 
 impl Push<'_> {
@@ -128,21 +132,24 @@ impl Push<'_> {
          Self::Say(_) => "/harness/say",
          Self::Edit(_) => "/harness/edit",
          Self::Delete => "/harness/delete",
+         Self::Block => "/harness/block",
+         Self::Intrude(_) => "/harness/intrude",
       }
    }
 
    const fn event(&self) -> &'static str {
       match self {
-         Self::Say(_) => "MESSAGE_CREATE",
+         Self::Say(_) | Self::Intrude(_) => "MESSAGE_CREATE",
          Self::Edit(_) => "MESSAGE_UPDATE",
          Self::Delete => "MESSAGE_DELETE",
+         Self::Block => "RELATIONSHIP_ADD",
       }
    }
 
    const fn content(&self) -> &str {
       match self {
-         Self::Say(content) | Self::Edit(content) => content,
-         Self::Delete => "",
+         Self::Say(content) | Self::Edit(content) | Self::Intrude(content) => content,
+         Self::Delete | Self::Block => "",
       }
    }
 }
@@ -234,7 +241,25 @@ impl Live<'_> {
       Ok(())
    }
 
-   /// Has the fake's user do `push`, and gives the message's id.
+   /// no-blocked-messages drops what a blocked user says, so Discord never
+   /// stores it.
+   fn no_blocked_messages(&self, token: &str, report: &mut Report) -> Result<(), Error> {
+      self.taken(token, &Push::Block)?;
+      let blocked = self.push(&Push::Intrude("from someone blocked"))?;
+      let kept = self.push(&Push::Say("after the blocked one"))?;
+      wait("Discord storing a message", TAKEN, || {
+         self.content(kept).map(drop)
+      })?;
+      if self.content(blocked).is_some() {
+         report
+            .failures
+            .push("no-blocked-messages let a blocked user's message into Discord".to_owned());
+      }
+      Ok(())
+   }
+
+   /// Has the fake do `push`, and gives the id of the message or user it
+   /// changed.
    fn push(&self, push: &Push<'_>) -> Result<u64, Error> {
       let told = ask(
          self.fake,
@@ -373,6 +398,7 @@ impl Live<'_> {
 
       self.clear_urls(&mut report)?;
       self.block_keywords(token, &mut report)?;
+      self.no_blocked_messages(token, &mut report)?;
 
       report.take(probe::probe(shell, token)?);
       Ok(report)
