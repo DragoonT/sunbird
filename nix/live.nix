@@ -111,12 +111,20 @@ pkgs.testers.runNixOSTest {
     machine.succeed("loginctl enable-linger alice")
     machine.wait_for_file("/run/user/1000/bus")
 
-    machine.succeed("${as} sh -c 'printf check | gnome-keyring-daemon --unlock --components=secrets'")
+    # One daemon under the user manager, in place of any the bus started with no password. A
+    # second one left the tokens locked on a busy builder, and Discord then came up signed out.
+    machine.succeed(
+        "${as} systemd-run --user --unit=keyring ${pkgs.runtimeShell} -c"
+        " 'printf check | ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --replace --foreground --unlock --components=secrets'"
+    )
+    machine.wait_until_succeeds("${as} busctl --user status org.freedesktop.secrets", timeout=60)
     for service in ["com.discord.libdiscord.storage", "com.discord.libdiscord.storage.integrated"]:
         for name in ["1:token", "multi:1:token"]:
             machine.succeed(
                 f"${as} sh -c 'printf %070d 0 | secret-tool store --label={name} application rust-keyring service {service} target default username {name}'"
             )
+    held = "${as} secret-tool lookup application rust-keyring service com.discord.libdiscord.storage target default username 1:token"
+    machine.succeed(f"{held} | grep -q 0")
     machine.succeed("${as} mkdir /home/alice/discord")
     machine.succeed("${as} plugin-harness sign-in /home/alice/discord")
     machine.succeed("${as} mkdir -p /home/alice/discord/sunbird/plugins")
@@ -130,6 +138,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_file("/run/user/1000/wayland-1")
     machine.succeed("${as} sh -c 'discord-with-sunbird > /home/alice/discord.log 2>&1 &'")
 
+    machine.succeed(f"{held} | grep -q 0")
     print(
         machine.succeed(
             "${as} plugin-harness live 127.0.0.1:4242 /home/alice/discord 127.0.0.1:8080 discord-with-sunbird ${plugins}/plugins/canary.wasm"
